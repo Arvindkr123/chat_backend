@@ -442,4 +442,148 @@ chatRoutes.get(
 );
 
 
+
+const markReadSchema = z.object({
+  userId: z.string().uuid("Invalid user ID"),
+});
+
+
+chatRoutes.post(
+  "/:chatId/message/:messageId/read",
+  async (req: Request, res: Response) => {
+    try {
+      // 1. Validate chat ID
+      const chatIdParam = req.params.chatId;
+
+      if (
+        typeof chatIdParam !== "string" ||
+        !z.string().uuid().safeParse(chatIdParam).success
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid chat ID",
+        });
+      }
+
+      const chatId = chatIdParam;
+
+      // 2. Validate message ID
+      const messageIdParam = req.params.messageId;
+
+      if (
+        typeof messageIdParam !== "string" ||
+        messageIdParam.trim().length === 0
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid message ID",
+        });
+      }
+
+      const messageId = messageIdParam;
+
+      // 3. Validate request body
+      const validation = markReadSchema.safeParse(req.body);
+
+      if (!validation.success) {
+        return res.status(400).json({
+          success: false,
+          message: "Validation failed",
+          errors: validation.error.issues,
+        });
+      }
+
+      const { userId } = validation.data;
+
+      // 4. Check chat exists and user belongs to it
+      const chat = await prisma.chat.findUnique({
+        where: { id: chatId },
+        include: {
+          chatParticipants: {
+            select: { userId: true },
+          },
+        },
+      });
+
+      if (!chat) {
+        return res.status(404).json({
+          success: false,
+          message: "Chat not found",
+        });
+      }
+
+      const isParticipant = chat.chatParticipants.some(
+        (participant) => participant.userId === userId
+      );
+
+      if (!isParticipant) {
+        return res.status(403).json({
+          success: false,
+          message: "You are not a participant of this chat",
+        });
+      }
+
+      // 5. Get message from Firestore
+      const messageRef = firestore
+        .collection("chats")
+        .doc(chatId)
+        .collection("messages")
+        .doc(messageId);
+
+      const messageSnapshot = await messageRef.get();
+
+      if (!messageSnapshot.exists) {
+        return res.status(404).json({
+          success: false,
+          message: "Message not found",
+        });
+      }
+
+      // 6. Don't allow a sender to mark their own message as read
+      const message = messageSnapshot.data();
+
+      if (message?.senderId === userId) {
+        return res.status(400).json({
+          success: false,
+          message: "You cannot mark your own message as read",
+        });
+      }
+
+      // 7. Create or update the read receipt
+      const readReceiptRef = messageRef
+        .collection("readReceipts")
+        .doc(userId);
+
+      await readReceiptRef.set(
+        {
+          userId,
+          readAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+
+      // 8. Return response
+      return res.status(200).json({
+        success: true,
+        message: "Message marked as read",
+        data: {
+          chatId,
+          messageId,
+          userId,
+          read: true,
+        },
+      });
+    } catch (error) {
+      console.error("Mark message read error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to mark message as read",
+      });
+    }
+  }
+);
+
+
+
 export default chatRoutes;
