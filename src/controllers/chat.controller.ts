@@ -29,6 +29,33 @@ const updateLastSeenSchema = z.object({
   messageId: z.string().trim().min(1, "Message ID is required"),
 });
 
+const createGroupSchema = z.object({
+  creatorId: z.string().uuid("Invalid creator ID"),
+  participantIds: z.array(z.string().uuid("Invalid participant ID"))
+    .min(2, "A group chat requires at least two additional participants")
+    .max(99, "A group chat can contain at most 100 participants"),
+});
+
+const manageParticipantsSchema = z.object({
+  requesterId: z.string().uuid("Invalid requester ID"),
+  participantIds: z.array(z.string().uuid("Invalid participant ID"))
+    .min(1, "At least one participant is required")
+    .max(100),
+});
+
+const removeParticipantSchema = z.object({
+  requesterId: z.string().uuid("Invalid requester ID"),
+});
+
+const editMessageSchema = z.object({
+  senderId: z.string().uuid("Invalid sender ID"),
+  text: z.string().trim().min(1, "Message cannot be empty").max(5000),
+});
+
+const deleteMessageSchema = z.object({
+  senderId: z.string().uuid("Invalid sender ID"),
+});
+
 function isValidUuid(value: unknown): value is string {
   return typeof value === "string" && z.string().uuid().safeParse(value).success;
 }
@@ -510,6 +537,408 @@ export async function updateLastSeen(req: Request, res: Response) {
     return res.status(500).json({
       success: false,
       message: "Failed to update last seen",
+    });
+  }
+}
+
+export async function createGroup(req: Request, res: Response) {
+  try {
+    const validation = createGroupSchema.safeParse(req.body);
+    if (!validation.success) {
+      return res.status(400).json({
+        success: false,
+        message: "Validation failed",
+        errors: validation.error.issues,
+      });
+    }
+
+    const { creatorId, participantIds } = validation.data;
+    const uniqueParticipantIds = [...new Set([creatorId, ...participantIds])];
+
+    if (uniqueParticipantIds.length < 3) {
+      return res.status(400).json({
+        success: false,
+        message: "A group chat requires at least three unique users",
+      });
+    }
+
+    const users = await prisma.user.findMany({
+      where: { id: { in: uniqueParticipantIds } },
+      select: { id: true },
+    });
+
+    if (users.length !== uniqueParticipantIds.length) {
+      return res.status(404).json({
+        success: false,
+        message: "One or more users do not exist",
+      });
+    }
+
+    // The first relation is the creator; all remaining relations are members.
+    const chat = await prisma.chat.create({
+      data: {
+        isGroup: true,
+        chatParticipants: {
+          create: uniqueParticipantIds.map((userId) => ({ userId })),
+        },
+      },
+      include: {
+        chatParticipants: {
+          include: {
+            user: {
+              select: { id: true, name: true, email: true },
+            },
+          },
+          orderBy: { joinedAt: "asc" },
+        },
+      },
+    });
+
+    return res.status(201).json({
+      success: true,
+      message: "Group chat created successfully",
+      data: {
+        chatId: chat.id,
+        isGroup: true,
+        participants: chat.chatParticipants,
+      },
+    });
+  } catch (error) {
+    console.error("Create group chat error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to create group chat",
+    });
+  }
+}
+
+export async function addGroupParticipants(req: Request, res: Response) {
+  try {
+    const chatId = req.params.chatId;
+    if (!isValidUuid(chatId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid chat ID",
+      });
+    }
+
+    const validation = manageParticipantsSchema.safeParse(req.body);
+    if (!validation.success) {
+      return res.status(400).json({
+        success: false,
+        message: "Validation failed",
+        errors: validation.error.issues,
+      });
+    }
+
+    const { requesterId, participantIds } = validation.data;
+    const chat = await getParticipantChat(chatId);
+
+    if (!chat) {
+      return res.status(404).json({
+        success: false,
+        message: "Chat not found",
+      });
+    }
+    if (!chat.isGroup) {
+      return res.status(400).json({
+        success: false,
+        message: "Participants can only be added to a group chat",
+      });
+    }
+
+    const requesterIsParticipant = chat.chatParticipants.some(
+      (participant) => participant.userId === requesterId
+    );
+    if (!requesterIsParticipant) {
+      return res.status(403).json({
+        success: false,
+        message: "You are not a participant of this group",
+      });
+    }
+
+    const uniqueParticipantIds = [...new Set(participantIds)];
+    const users = await prisma.user.findMany({
+      where: { id: { in: uniqueParticipantIds } },
+      select: { id: true },
+    });
+
+    if (users.length !== uniqueParticipantIds.length) {
+      return res.status(404).json({
+        success: false,
+        message: "One or more users do not exist",
+      });
+    }
+
+    await prisma.chatParticipant.createMany({
+      data: uniqueParticipantIds.map((userId) => ({ chatId, userId })),
+      skipDuplicates: true,
+    });
+
+    const updatedChat = await prisma.chat.findUnique({
+      where: { id: chatId },
+      include: {
+        chatParticipants: {
+          include: {
+            user: {
+              select: { id: true, name: true, email: true },
+            },
+          },
+        },
+      },
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Participants added successfully",
+      data: {
+        chatId,
+        participants: updatedChat?.chatParticipants ?? [],
+      },
+    });
+  } catch (error) {
+    console.error("Add group participants error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to add group participants",
+    });
+  }
+}
+
+export async function removeGroupParticipant(req: Request, res: Response) {
+  try {
+    const chatId = req.params.chatId;
+    const participantId = req.params.participantId;
+
+    if (!isValidUuid(chatId) || !isValidUuid(participantId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid chat or participant ID",
+      });
+    }
+
+    const validation = removeParticipantSchema.safeParse(req.body);
+    if (!validation.success) {
+      return res.status(400).json({
+        success: false,
+        message: "Validation failed",
+        errors: validation.error.issues,
+      });
+    }
+
+    const { requesterId } = validation.data;
+    const chat = await prisma.chat.findUnique({
+      where: { id: chatId },
+      include: { chatParticipants: true },
+    });
+
+    if (!chat) {
+      return res.status(404).json({
+        success: false,
+        message: "Chat not found",
+      });
+    }
+    if (!chat.isGroup) {
+      return res.status(400).json({
+        success: false,
+        message: "Participants can only be removed from a group chat",
+      });
+    }
+
+    const participantIds = chat.chatParticipants.map(
+      (participant) => participant.userId
+    );
+    if (!participantIds.includes(requesterId)) {
+      return res.status(403).json({
+        success: false,
+        message: "You are not a participant of this group",
+      });
+    }
+
+    if (!participantIds.includes(participantId)) {
+      return res.status(404).json({
+        success: false,
+        message: "Participant not found in this group",
+      });
+    }
+
+    await prisma.chatParticipant.delete({
+      where: {
+        chatId_userId: { chatId, userId: participantId },
+      },
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Participant removed successfully",
+      data: { chatId, participantId },
+    });
+  } catch (error) {
+    console.error("Remove group participant error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to remove group participant",
+    });
+  }
+}
+
+export async function editMessage(req: Request, res: Response) {
+  try {
+    const chatId = req.params.chatId;
+    const messageId = req.params.messageId;
+
+    if (!isValidUuid(chatId) || typeof messageId !== "string" || messageId.trim().length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid chat or message ID",
+      });
+    }
+
+    const validation = editMessageSchema.safeParse(req.body);
+    if (!validation.success) {
+      return res.status(400).json({
+        success: false,
+        message: "Validation failed",
+        errors: validation.error.issues,
+      });
+    }
+
+    const { senderId, text } = validation.data;
+    const chat = await getParticipantChat(chatId);
+
+    if (!chat) {
+      return res.status(404).json({
+        success: false,
+        message: "Chat not found",
+      });
+    }
+
+    const isParticipant = chat.chatParticipants.some(
+      (participant) => participant.userId === senderId
+    );
+    if (!isParticipant) {
+      return res.status(403).json({
+        success: false,
+        message: "You are not a participant of this chat",
+      });
+    }
+
+    const messageRef = firestore
+      .collection("chats")
+      .doc(chatId)
+      .collection("messages")
+      .doc(messageId);
+    const messageSnapshot = await messageRef.get();
+
+    if (!messageSnapshot.exists) {
+      return res.status(404).json({
+        success: false,
+        message: "Message not found",
+      });
+    }
+
+    const message = messageSnapshot.data();
+    if (message?.senderId !== senderId) {
+      return res.status(403).json({
+        success: false,
+        message: "You can only edit your own messages",
+      });
+    }
+
+    await messageRef.update({
+      text,
+      editedAt: FieldValue.serverTimestamp(),
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Message updated successfully",
+      data: { chatId, messageId, text, edited: true },
+    });
+  } catch (error) {
+    console.error("Edit message error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to edit message",
+    });
+  }
+}
+
+export async function deleteMessage(req: Request, res: Response) {
+  try {
+    const chatId = req.params.chatId;
+    const messageId = req.params.messageId;
+
+    if (!isValidUuid(chatId) || typeof messageId !== "string" || messageId.trim().length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid chat or message ID",
+      });
+    }
+
+    const validation = deleteMessageSchema.safeParse(req.body);
+    if (!validation.success) {
+      return res.status(400).json({
+        success: false,
+        message: "Validation failed",
+        errors: validation.error.issues,
+      });
+    }
+
+    const { senderId } = validation.data;
+    const chat = await getParticipantChat(chatId);
+
+    if (!chat) {
+      return res.status(404).json({
+        success: false,
+        message: "Chat not found",
+      });
+    }
+
+    const isParticipant = chat.chatParticipants.some(
+      (participant) => participant.userId === senderId
+    );
+    if (!isParticipant) {
+      return res.status(403).json({
+        success: false,
+        message: "You are not a participant of this chat",
+      });
+    }
+
+    const messageRef = firestore
+      .collection("chats")
+      .doc(chatId)
+      .collection("messages")
+      .doc(messageId);
+    const messageSnapshot = await messageRef.get();
+
+    if (!messageSnapshot.exists) {
+      return res.status(404).json({
+        success: false,
+        message: "Message not found",
+      });
+    }
+
+    const message = messageSnapshot.data();
+    if (message?.senderId !== senderId) {
+      return res.status(403).json({
+        success: false,
+        message: "You can only delete your own messages",
+      });
+    }
+
+    await messageRef.delete();
+
+    return res.status(200).json({
+      success: true,
+      message: "Message deleted successfully",
+      data: { chatId, messageId, deleted: true },
+    });
+  } catch (error) {
+    console.error("Delete message error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to delete message",
     });
   }
 }
