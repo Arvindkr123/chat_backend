@@ -150,8 +150,6 @@ chatRoutes.post("/create", async (req: Request, res: Response) => {
 });
 
 
-
-
 const sendMessageSchema = z.object({
   senderId: z.string().uuid("Invalid sender ID"),
   text: z.string().trim().min(1, "Message cannot be empty").max(5000),
@@ -287,6 +285,157 @@ chatRoutes.post(
       return res.status(500).json({
         success: false,
         message: "Failed to send message",
+      });
+    }
+  }
+);
+
+
+
+const getMessagesQuerySchema = z.object({
+  // Temporary requester identity until authentication is implemented
+  userId: z.string().uuid("Invalid user ID"),
+
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+
+  cursor: z.string().min(1).optional(),
+});
+
+// GET /chat/:chatId/messages?userId=...&limit=50&cursor=...
+chatRoutes.get(
+  "/:chatId/messages",
+  async (req: Request, res: Response) => {
+    try {
+      // 1. Validate chat ID
+      const chatIdParam = req.params.chatId;
+
+      if (
+        typeof chatIdParam !== "string" ||
+        !z.string().uuid().safeParse(chatIdParam).success
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid chat ID",
+        });
+      }
+
+      const chatId: string = chatIdParam;
+
+      // 2. Validate query parameters
+      const validation = getMessagesQuerySchema.safeParse(req.query);
+
+      if (!validation.success) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid query parameters",
+          errors: validation.error.issues,
+        });
+      }
+
+      const { userId, limit, cursor } = validation.data;
+
+      // 3. Find chat and participants in PostgreSQL
+      const chat = await prisma.chat.findUnique({
+        where: { id: chatId },
+        include: {
+          chatParticipants: {
+            select: { userId: true },
+          },
+        },
+      });
+
+      if (!chat) {
+        return res.status(404).json({
+          success: false,
+          message: "Chat not found",
+        });
+      }
+
+      // 4. Check requester is a chat participant
+      const isParticipant = chat.chatParticipants.some(
+        (participant) => participant.userId === userId
+      );
+
+      if (!isParticipant) {
+        return res.status(403).json({
+          success: false,
+          message: "You are not a participant of this chat",
+        });
+      }
+
+      // 5. Reference this chat's Firestore messages
+      const messagesRef = firestore
+        .collection("chats")
+        .doc(chatId)
+        .collection("messages");
+
+      // 6. Build the Firestore query
+      let messagesQuery = messagesRef
+        .orderBy("createdAt", "asc")
+        .limit(limit + 1);
+
+      // 7. Apply cursor if provided
+      if (cursor) {
+        const cursorSnapshot = await messagesRef.doc(cursor).get();
+
+        if (!cursorSnapshot.exists) {
+          return res.status(400).json({
+            success: false,
+            message: "Invalid message cursor",
+          });
+        }
+
+        messagesQuery = messagesQuery.startAfter(cursorSnapshot);
+      }
+
+      // 8. Fetch messages
+      const snapshot = await messagesQuery.get();
+
+      // Fetch one extra document to determine whether another page exists
+      const hasMore = snapshot.docs.length > limit;
+
+      const pageDocs = snapshot.docs.slice(0, limit);
+
+      // 9. Format Firestore documents for API response
+      const messages = pageDocs.map((doc) => {
+        const data = doc.data();
+
+        return {
+          messageId: doc.id,
+          senderId: data.senderId,
+          text: data.text,
+          createdAt:
+            data.createdAt instanceof Timestamp
+              ? data.createdAt.toDate().toISOString()
+              : null,
+        };
+      });
+
+      // 10. Return messages and next cursor
+      const nextCursor =
+        hasMore && pageDocs.length > 0
+          ? pageDocs[pageDocs.length - 1]?.id ?? null
+          : null;
+
+      return res.status(200).json({
+        success: true,
+        message: "Messages retrieved successfully",
+        data: {
+          chatId,
+          messages,
+          pagination: {
+            limit,
+            hasMore,
+            nextCursor,
+          },
+        },
+      });
+    } catch (error) {
+      console.error("Get messages error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to retrieve messages",
       });
     }
   }
