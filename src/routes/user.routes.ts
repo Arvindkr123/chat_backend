@@ -1,7 +1,7 @@
 import { Router } from "express";
 import type { Request, Response } from "express";
-import { Prisma } from "../generated/prisma/client.js";
-import { prisma } from "../lib/prisma.js";
+import { Prisma } from "../generated/prisma/client";
+import { prisma } from "../lib/prisma";
 import { z } from "zod";
 
 const router = Router();

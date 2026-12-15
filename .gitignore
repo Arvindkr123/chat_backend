@@ -8,3 +8,5 @@ node_modules
 .claude/skills/*
 task.txt
 docker-compose.yml
+.env
+serviceAccountKey.json
